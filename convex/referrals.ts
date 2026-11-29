@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { query, mutation } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { requireAuth, requireRole, resolveOrgId, visibleCaseIds, getCaseForUser } from "./lib/auth";
 
 export const list = query({
   args: {
@@ -9,13 +9,8 @@ export const list = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    // Get all cases for the org to scope referrals
-    const effectiveOrgId = args.orgId ?? user.organizationId;
-    const orgCases = await ctx.db
-      .query("cases")
-      .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
-      .collect();
-    const caseIds = new Set(orgCases.map((c) => c._id));
+    resolveOrgId(user, args.orgId);
+    const caseIds = await visibleCaseIds(ctx, user);
     let all = await ctx.db.query("referrals").order("desc").collect();
     // Filter to only referrals belonging to org cases
     all = all.filter((r) => caseIds.has(r.caseId));
@@ -29,9 +24,10 @@ export const list = query({
 export const getById = query({
   args: { id: v.id("referrals") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
     const referral = await ctx.db.get(args.id);
     if (!referral) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, referral.caseId);
     return referral;
   },
 });
@@ -39,7 +35,8 @@ export const getById = query({
 export const listByCase = query({
   args: { caseId: v.id("cases") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
+    await getCaseForUser(ctx, user, args.caseId);
     const referrals = await ctx.db
       .query("referrals")
       .withIndex("by_case", (q) => q.eq("caseId", args.caseId))
@@ -63,12 +60,8 @@ export const listAll = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
-    const orgCases = await ctx.db
-      .query("cases")
-      .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
-      .collect();
-    const caseIds = new Set(orgCases.map((c) => c._id));
+    resolveOrgId(user, args.orgId);
+    const caseIds = await visibleCaseIds(ctx, user);
     let results = await ctx.db.query("referrals").order("desc").collect();
     results = results.filter((r) => caseIds.has(r.caseId));
     if (args.status) {
@@ -94,11 +87,17 @@ export const create = mutation({
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
     const partner = await ctx.db.get(args.partnerId);
-    if (!partner || !partner.isActive) {
+    if (
+      !partner ||
+      !partner.isActive ||
+      (partner.organizationId !== undefined && partner.organizationId !== user.organizationId)
+    ) {
       throw new Error("Referrals require an active partner organization");
     }
-    const caseDoc = await ctx.db.get(args.caseId);
-    if (!caseDoc) throw new Error("The requested record was not found");
+    const caseDoc = await getCaseForUser(ctx, user, args.caseId);
+    if (args.clientId !== undefined && args.clientId !== caseDoc.clientId) {
+      throw new Error("Client does not match this case");
+    }
     const now = Date.now();
     const referralId = await ctx.db.insert("referrals", {
       caseId: args.caseId,
@@ -142,9 +141,10 @@ export const update = mutation({
     outcome: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
+    const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, existing.caseId);
     const updates: Record<string, any> = { updatedAt: Date.now() };
     if (args.reason !== undefined) updates.reason = args.reason;
     if (args.urgency !== undefined) updates.urgency = args.urgency;
@@ -165,6 +165,7 @@ export const updateStatus = mutation({
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, existing.caseId);
     const updates: Record<string, any> = {
       status: args.status,
       updatedAt: Date.now(),
@@ -190,6 +191,7 @@ export const remove = mutation({
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, existing.caseId);
     await ctx.db.delete(args.id);
     await ctx.db.insert("auditLogs", {
       userId: user._id,

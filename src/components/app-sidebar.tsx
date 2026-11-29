@@ -27,6 +27,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { withPreservedDemoQuery } from "@/lib/demo";
+import { UserButton } from "@clerk/nextjs";
 
 const NAV_ITEMS = [
   { label: "Dashboard", href: "/dashboard/caseload", icon: LayoutDashboard, roles: ["Admin", "CaseManager", "CaseWorker", "IntakeSpecialist", "ReadOnlyViewer"] },
@@ -102,6 +103,7 @@ export function AppSidebar() {
             <p className="text-sm font-medium truncate">{currentUser.name}</p>
             <p className="text-xs text-muted-foreground truncate">{currentUser.role}</p>
           </div>
+          <UserButton />
         </div>
       </SidebarFooter>
     </Sidebar>

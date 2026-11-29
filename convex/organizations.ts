@@ -1,29 +1,32 @@
 import { v } from "convex/values";
-import { query, mutation } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { query, mutation, internalMutation } from "./_generated/server";
+import { requireAuth, requireRole, assertSameOrg } from "./lib/auth";
 
+// Each user only ever sees their own organization.
 export const list = query({
   args: {},
   handler: async (ctx) => {
     const user = await requireAuth(ctx);
-    return await ctx.db
-      .query("organizations")
-      .withIndex("by_isActive", (q) => q.eq("isActive", true))
-      .collect();
+    const org = await ctx.db.get(user.organizationId);
+    return org && org.isActive ? [org] : [];
   },
 });
 
 export const getById = query({
   args: { id: v.id("organizations") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
+    assertSameOrg(user, args.id);
     const org = await ctx.db.get(args.id);
     if (!org) throw new Error("The requested record was not found");
     return org;
   },
 });
 
-export const create = mutation({
+// New organizations are created by the operator from the Convex CLI, not from
+// the browser, so an Admin of one organization can't spin up others:
+//   npx convex run organizations:create '{"name":"...","slug":"..."}' --prod
+export const create = internalMutation({
   args: {
     name: v.string(),
     slug: v.string(),
@@ -34,7 +37,6 @@ export const create = mutation({
     logoUrl: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    await requireRole(ctx, ["Admin"]);
     const now = Date.now();
     return await ctx.db.insert("organizations", {
       name: args.name,
@@ -65,7 +67,8 @@ export const update = mutation({
     logoUrl: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    await requireRole(ctx, ["Admin"]);
+    const user = await requireRole(ctx, ["Admin"]);
+    assertSameOrg(user, args.id);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
     const { id, ...fields } = args;
@@ -81,7 +84,8 @@ export const update = mutation({
 export const remove = mutation({
   args: { id: v.id("organizations") },
   handler: async (ctx, args) => {
-    await requireRole(ctx, ["Admin"]);
+    const user = await requireRole(ctx, ["Admin"]);
+    assertSameOrg(user, args.id);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
     await ctx.db.patch(args.id, { isActive: false, updatedAt: Date.now() });

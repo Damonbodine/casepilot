@@ -1,6 +1,14 @@
 import { v } from "convex/values";
 import { query, mutation } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import {
+  requireAuth,
+  requireRole,
+  resolveOrgId,
+  canSeeCase,
+  getCaseForUser,
+  getClientForUser,
+  getOrgUser,
+} from "./lib/auth";
 
 const STATUS_PIPELINE = ["Open", "InProgress", "PendingReview", "OnHold", "Closed"];
 const VALID_TRANSITIONS: Record<string, string[]> = {
@@ -21,7 +29,7 @@ export const list = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
     let results;
     if (args.status) {
       results = await ctx.db
@@ -36,6 +44,7 @@ export const list = query({
         .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
         .collect();
     }
+    results = results.filter((c) => canSeeCase(user, c));
     if (args.priority) {
       results = results.filter((c) => c.priority === args.priority);
     }
@@ -49,9 +58,8 @@ export const list = query({
 export const getById = query({
   args: { id: v.id("cases") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
-    const caseDoc = await ctx.db.get(args.id);
-    if (!caseDoc) throw new Error("The requested record was not found");
+    const user = await requireAuth(ctx);
+    const caseDoc = await getCaseForUser(ctx, user, args.id);
     const client = await ctx.db.get(caseDoc.clientId);
     const worker = await ctx.db.get(caseDoc.assignedWorkerId);
     const manager = caseDoc.assignedManagerId ? await ctx.db.get(caseDoc.assignedManagerId) : null;
@@ -69,6 +77,7 @@ export const listByAssignedWorker = query({
     if (user.role === "CaseWorker" && user._id !== args.workerId) {
       throw new Error("You can only access your assigned cases");
     }
+    await getOrgUser(ctx, user, args.workerId);
     let results;
     if (args.status) {
       results = await ctx.db
@@ -83,6 +92,7 @@ export const listByAssignedWorker = query({
         .withIndex("by_assignedWorker", (q) => q.eq("assignedWorkerId", args.workerId))
         .collect();
     }
+    results = results.filter((c) => c.organizationId === user.organizationId);
     const enriched = await Promise.all(
       results.map(async (c) => {
         const client = await ctx.db.get(c.clientId);
@@ -100,19 +110,19 @@ export const listByStatus = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
-    if (args.status) {
-      return await ctx.db
-        .query("cases")
-        .withIndex("by_organization_status", (q) =>
-          q.eq("organizationId", effectiveOrgId).eq("status", args.status as any)
-        )
-        .collect();
-    }
-    return await ctx.db
-      .query("cases")
-      .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
-      .collect();
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
+    const results = args.status
+      ? await ctx.db
+          .query("cases")
+          .withIndex("by_organization_status", (q) =>
+            q.eq("organizationId", effectiveOrgId).eq("status", args.status as any)
+          )
+          .collect()
+      : await ctx.db
+          .query("cases")
+          .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
+          .collect();
+    return results.filter((c) => canSeeCase(user, c));
   },
 });
 
@@ -120,11 +130,13 @@ export const getStats = query({
   args: { orgId: v.optional(v.id("organizations")) },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
-    const all = await ctx.db
-      .query("cases")
-      .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
-      .collect();
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
+    const all = (
+      await ctx.db
+        .query("cases")
+        .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
+        .collect()
+    ).filter((c) => canSeeCase(user, c));
     const statusCounts: Record<string, number> = {};
     const priorityCounts: Record<string, number> = {};
     let totalActive = 0;
@@ -143,11 +155,13 @@ export const getAgingMetrics = query({
   args: { orgId: v.optional(v.id("organizations")) },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
-    const all = await ctx.db
-      .query("cases")
-      .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
-      .collect();
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
+    const all = (
+      await ctx.db
+        .query("cases")
+        .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
+        .collect()
+    ).filter((c) => canSeeCase(user, c));
     const now = Date.now();
     const openCases = all.filter((c) => c.status !== "Closed");
     const avgDaysOpen =
@@ -181,8 +195,13 @@ export const create = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker", "IntakeSpecialist"]);
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
+    await getClientForUser(ctx, user, args.clientId);
     let workerId = args.assignedWorkerId ?? user._id;
     let worker = await ctx.db.get(workerId);
+    if (worker && (worker.organizationId !== user.organizationId || !worker.isActive)) {
+      throw new Error("Cases can only be assigned to active staff in your organization");
+    }
     // If the assigned user isn't a CaseWorker/CaseManager (e.g. Admin or IntakeSpecialist creating via intake),
     // auto-assign to the first available CaseWorker in the organization.
     if (!worker || (worker.role !== "CaseWorker" && worker.role !== "CaseManager")) {
@@ -209,7 +228,6 @@ export const create = mutation({
         throw new Error("Worker has reached their maximum caseload limit");
       }
     }
-    const effectiveOrgId = args.orgId ?? user.organizationId;
     const now = Date.now();
     const existingCases = await ctx.db
       .query("cases")
@@ -264,11 +282,7 @@ export const update = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
-    const existing = await ctx.db.get(args.id);
-    if (!existing) throw new Error("The requested record was not found");
-    if (user.role === "CaseWorker" && existing.assignedWorkerId !== user._id) {
-      throw new Error("You can only access your assigned cases");
-    }
+    const existing = await getCaseForUser(ctx, user, args.id);
     const updates: Record<string, any> = { updatedAt: Date.now() };
     if (args.description !== undefined) updates.description = args.description;
     if (args.priority !== undefined) updates.priority = args.priority;
@@ -295,11 +309,7 @@ export const updateStatus = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
-    const existing = await ctx.db.get(args.id);
-    if (!existing) throw new Error("The requested record was not found");
-    if (user.role === "CaseWorker" && existing.assignedWorkerId !== user._id) {
-      throw new Error("You can only access your assigned cases");
-    }
+    const existing = await getCaseForUser(ctx, user, args.id);
     const allowed = VALID_TRANSITIONS[existing.status];
     if (!allowed || !allowed.includes(args.status)) {
       throw new Error("Cases can only advance one stage at a time");
@@ -343,10 +353,9 @@ export const reassign = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
-    const existing = await ctx.db.get(args.id);
-    if (!existing) throw new Error("The requested record was not found");
-    const newWorker = await ctx.db.get(args.newWorkerId);
-    if (!newWorker || (newWorker.role !== "CaseWorker" && newWorker.role !== "CaseManager")) {
+    const existing = await getCaseForUser(ctx, user, args.id);
+    const newWorker = await getOrgUser(ctx, user, args.newWorkerId);
+    if (!newWorker.isActive || (newWorker.role !== "CaseWorker" && newWorker.role !== "CaseManager")) {
       throw new Error("Case must have an assigned worker with CaseWorker or CaseManager role");
     }
     if (newWorker.caseloadLimit) {
@@ -387,8 +396,7 @@ export const remove = mutation({
   args: { id: v.id("cases") },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
-    const existing = await ctx.db.get(args.id);
-    if (!existing) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, args.id);
 
     // Cascade delete related records
     const caseNotes = await ctx.db.query("caseNotes").withIndex("by_case", (q) => q.eq("caseId", args.id)).collect();

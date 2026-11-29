@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { query, mutation } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { requireAuth, requireRole, resolveOrgId, assertSameOrg } from "./lib/auth";
 
 export const list = query({
   args: {
@@ -10,7 +10,7 @@ export const list = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
     let results;
     if (args.isActive !== undefined) {
       results = await ctx.db
@@ -35,16 +35,17 @@ export const list = query({
 export const getById = query({
   args: { id: v.id("services") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
     const service = await ctx.db.get(args.id);
     if (!service) throw new Error("The requested record was not found");
+    assertSameOrg(user, service.organizationId);
     return service;
   },
 });
 
 export const create = mutation({
   args: {
-    orgId: v.id("organizations"),
+    orgId: v.optional(v.id("organizations")),
     name: v.string(),
     description: v.optional(v.string()),
     category: v.optional(v.string()),
@@ -53,6 +54,7 @@ export const create = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
+    const orgId = resolveOrgId(user, args.orgId);
     const now = Date.now();
     return await ctx.db.insert("services", {
       name: args.name,
@@ -61,7 +63,7 @@ export const create = mutation({
       deliveryMethod: "InPerson",
       isActive: true,
       requiresApproval: false,
-      organizationId: args.orgId,
+      organizationId: orgId,
       createdAt: now,
       updatedAt: now,
     });
@@ -79,9 +81,10 @@ export const update = mutation({
     isActive: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
-    await requireRole(ctx, ["Admin", "CaseManager"]);
+    const user = await requireRole(ctx, ["Admin", "CaseManager"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    assertSameOrg(user, existing.organizationId);
     const updates: Record<string, any> = { updatedAt: Date.now() };
     if (args.name !== undefined) updates.name = args.name;
     if (args.description !== undefined) updates.description = args.description;
@@ -95,9 +98,10 @@ export const update = mutation({
 export const remove = mutation({
   args: { id: v.id("services") },
   handler: async (ctx, args) => {
-    await requireRole(ctx, ["Admin"]);
+    const user = await requireRole(ctx, ["Admin"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    assertSameOrg(user, existing.organizationId);
     await ctx.db.patch(args.id, { isActive: false, updatedAt: Date.now() });
     return args.id;
   },

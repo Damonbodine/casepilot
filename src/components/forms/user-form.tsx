@@ -74,11 +74,12 @@ export function UserForm({ initialData, onSuccess }: UserFormProps) {
     try {
       await updateUser({
         id: initialData._id,
-        email: values.email,
         phone: values.phone || undefined,
+        title: values.title || undefined,
         role: values.role,
         isActive: values.isActive,
-      } as any);
+        caseloadLimit: values.caseloadLimit,
+      });
       toast({ title: "User updated", description: "User profile has been updated successfully." });
       onSuccess?.();
     } catch (error) {
@@ -102,7 +103,7 @@ export function UserForm({ initialData, onSuccess }: UserFormProps) {
           <FormField control={form.control} name="email" render={({ field }) => (
             <FormItem>
               <FormLabel>Email *</FormLabel>
-              <FormControl><Input type="email" placeholder="email@org.com" {...field} /></FormControl>
+              <FormControl><Input type="email" placeholder="email@org.com" disabled {...field} /></FormControl>
               <FormMessage />
             </FormItem>
           )} />

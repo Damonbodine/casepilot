@@ -2,6 +2,10 @@ import { action } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { v } from "convex/values";
 
+// Every action checks the caller (via a gated internal query that sees their
+// auth) before reading any data or calling the model.
+const AI_ROLES = ["Admin", "CaseManager", "CaseWorker", "IntakeSpecialist"];
+
 const PROMPTS: Record<string, string> = {
   caseDescription:
     "You are a professional case manager writing for a social services case file. Write a concise case description including the presenting issue, relevant background, and immediate needs. Use formal, objective language. Output only the description text.",
@@ -37,7 +41,7 @@ async function callOpenRouter(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        model: "nvidia/nemotron-3-super-120b-a12b:free",
+        model: process.env.OPENROUTER_MODEL ?? "nvidia/nemotron-3-super-120b-a12b:free",
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: userMessage },
@@ -68,6 +72,7 @@ export const generate = action({
     context: v.any(),
   },
   handler: async (ctx, args) => {
+    await ctx.runQuery(internal.aiHelpers.checkCaller, { roles: AI_ROLES });
     const systemPrompt = PROMPTS[args.fieldName];
     if (!systemPrompt) {
       throw new Error(`Unknown field name: ${args.fieldName}`);
@@ -77,6 +82,9 @@ export const generate = action({
       typeof args.context === "string"
         ? args.context
         : JSON.stringify(args.context, null, 2);
+    if (userMessage.length > 20000) {
+      throw new Error("Too much text to draft from. Shorten it and try again.");
+    }
 
     return await callOpenRouter(systemPrompt, userMessage);
   },
@@ -218,10 +226,7 @@ export const recommendServices = action({
       internal.aiHelpers.getClient,
       { id: args.clientId }
     );
-    const services = await ctx.runQuery(
-      internal.aiHelpers.listActiveServices,
-      { orgId: client.organizationId }
-    );
+    const services = await ctx.runQuery(internal.aiHelpers.listActiveServices, {});
 
     const systemPrompt = `You are a social services coordinator matching clients to available services. Analyze the client profile and available services, then recommend the top 3-5 best matches.
 
@@ -262,38 +267,18 @@ export const suggestCaseWorker = action({
   args: {
     clientId: v.id("clients"),
     caseType: v.string(),
-    orgId: v.id("organizations"),
+    orgId: v.optional(v.id("organizations")),
   },
   handler: async (ctx, args) => {
+    // getClient checks the caller's role and that the client is in their org;
+    // listWorkerProfiles only returns the caller's own organization.
     const client = await ctx.runQuery(
       internal.aiHelpers.getClient,
       { id: args.clientId }
     );
-    const users = await ctx.runQuery(
-      internal.aiHelpers.listOrgUsers,
+    const workerProfiles = await ctx.runQuery(
+      internal.aiHelpers.listWorkerProfiles,
       { orgId: args.orgId }
-    );
-    const workers = users.filter(
-      (u: any) => u.isActive && (u.role === "CaseWorker" || u.role === "CaseManager")
-    );
-
-    const workerProfiles = await Promise.all(
-      workers.map(async (w: any) => {
-        const cases = await ctx.runQuery(
-          internal.aiHelpers.listCasesByWorker,
-          { workerId: w._id }
-        );
-        const activeCases = cases.filter((c: any) => c.status !== "Closed");
-        return {
-          id: w._id,
-          name: w.name,
-          role: w.role,
-          title: w.title,
-          activeCaseCount: activeCases.length,
-          caseloadLimit: w.caseloadLimit,
-          caseTypes: [...new Set(activeCases.map((c: any) => c.type))],
-        };
-      })
     );
 
     const systemPrompt = `You are a case management supervisor assigning new cases. Analyze the client needs and available case workers, then suggest the best worker for this case.

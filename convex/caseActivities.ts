@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { query, mutation } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { requireAuth, requireRole, resolveOrgId, visibleCaseIds, getCaseForUser } from "./lib/auth";
 
 export const list = query({
   args: {
@@ -9,12 +9,8 @@ export const list = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
-    const orgCases = await ctx.db
-      .query("cases")
-      .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
-      .collect();
-    const caseIds = new Set(orgCases.map((c) => c._id));
+    resolveOrgId(user, args.orgId);
+    const caseIds = await visibleCaseIds(ctx, user);
     const all = await ctx.db.query("caseActivities").order("desc").take(200);
     const filtered = all.filter((a) => caseIds.has(a.caseId));
     if (args.activityType) {
@@ -27,9 +23,10 @@ export const list = query({
 export const getById = query({
   args: { id: v.id("caseActivities") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
     const activity = await ctx.db.get(args.id);
     if (!activity) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, activity.caseId);
     return activity;
   },
 });
@@ -40,8 +37,9 @@ export const listByCase = query({
     limit: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
-    const lim = args.limit ?? 50;
+    const user = await requireAuth(ctx);
+    await getCaseForUser(ctx, user, args.caseId);
+    const lim = Math.min(args.limit ?? 50, 200);
     const activities = await ctx.db
       .query("caseActivities")
       .withIndex("by_case", (q) => q.eq("caseId", args.caseId))
@@ -66,6 +64,7 @@ export const create = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
+    await getCaseForUser(ctx, user, args.caseId);
     return await ctx.db.insert("caseActivities", {
       caseId: args.caseId,
       userId: user._id,
@@ -79,9 +78,10 @@ export const create = mutation({
 export const remove = mutation({
   args: { id: v.id("caseActivities") },
   handler: async (ctx, args) => {
-    await requireRole(ctx, ["Admin"]);
+    const user = await requireRole(ctx, ["Admin"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, existing.caseId);
     await ctx.db.delete(args.id);
     return args.id;
   },

@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { query, mutation } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { requireAuth, getOrgUser } from "./lib/auth";
 
 export const list = query({
   args: { orgId: v.optional(v.id("organizations")) },
@@ -21,8 +21,9 @@ export const getById = query({
     const user = await requireAuth(ctx);
     const notification = await ctx.db.get(args.id);
     if (!notification) throw new Error("The requested record was not found");
-    if (notification.userId !== user._id && user.role !== "Admin") {
-      throw new Error("Your role does not have permission for this action");
+    if (notification.userId !== user._id) {
+      if (user.role !== "Admin") throw new Error("Your role does not have permission for this action");
+      await getOrgUser(ctx, user, notification.userId);
     }
     return notification;
   },
@@ -37,8 +38,9 @@ export const listForUser = query({
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
     const effectiveUserId = args.userId ?? user._id;
-    if (user._id !== effectiveUserId && user.role !== "Admin") {
-      throw new Error("Your role does not have permission for this action");
+    if (user._id !== effectiveUserId) {
+      if (user.role !== "Admin") throw new Error("Your role does not have permission for this action");
+      await getOrgUser(ctx, user, effectiveUserId);
     }
     const lim = args.limit ?? 50;
     if (args.unreadOnly) {
@@ -61,8 +63,9 @@ export const getUnreadCount = query({
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
     const effectiveUserId = args.userId ?? user._id;
-    if (user._id !== effectiveUserId && user.role !== "Admin") {
-      throw new Error("Your role does not have permission for this action");
+    if (user._id !== effectiveUserId) {
+      if (user.role !== "Admin") throw new Error("Your role does not have permission for this action");
+      await getOrgUser(ctx, user, effectiveUserId);
     }
     const unread = await ctx.db
       .query("notifications")
@@ -82,9 +85,17 @@ export const create = mutation({
     relatedCaseId: v.optional(v.id("cases")),
   },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
+    // Only notify people in your own organization.
+    const recipient = await getOrgUser(ctx, user, args.userId);
+    if (args.relatedCaseId) {
+      const caseDoc = await ctx.db.get(args.relatedCaseId);
+      if (!caseDoc || caseDoc.organizationId !== user.organizationId) {
+        throw new Error("The requested record was not found");
+      }
+    }
     return await ctx.db.insert("notifications", {
-      userId: args.userId,
+      userId: recipient._id,
       type: args.type as any,
       title: args.title,
       message: args.message,
@@ -115,8 +126,9 @@ export const markAllAsRead = mutation({
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
     const effectiveUserId = args.userId ?? user._id;
-    if (user._id !== effectiveUserId && user.role !== "Admin") {
-      throw new Error("Your role does not have permission for this action");
+    if (user._id !== effectiveUserId) {
+      if (user.role !== "Admin") throw new Error("Your role does not have permission for this action");
+      await getOrgUser(ctx, user, effectiveUserId);
     }
     const unread = await ctx.db
       .query("notifications")
@@ -135,8 +147,9 @@ export const remove = mutation({
     const user = await requireAuth(ctx);
     const notification = await ctx.db.get(args.id);
     if (!notification) throw new Error("The requested record was not found");
-    if (notification.userId !== user._id && user.role !== "Admin") {
-      throw new Error("Your role does not have permission for this action");
+    if (notification.userId !== user._id) {
+      if (user.role !== "Admin") throw new Error("Your role does not have permission for this action");
+      await getOrgUser(ctx, user, notification.userId);
     }
     await ctx.db.delete(args.id);
     return args.id;
