@@ -1,6 +1,16 @@
 import { v } from "convex/values";
 import { query, mutation } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { requireAuth, requireRole, resolveOrgId, visibleCaseIds, getCaseForUser, ActiveUser } from "./lib/auth";
+import { MutationCtx } from "./_generated/server";
+import { Id } from "./_generated/dataModel";
+
+async function getOrgService(ctx: MutationCtx, user: ActiveUser, serviceId: Id<"services">) {
+  const service = await ctx.db.get(serviceId);
+  if (!service || service.organizationId !== user.organizationId) {
+    throw new Error("The requested record was not found");
+  }
+  return service;
+}
 
 export const list = query({
   args: {
@@ -9,20 +19,17 @@ export const list = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
+    resolveOrgId(user, args.orgId);
+    // Scope to cases this user may see in their org
+    const caseIds = await visibleCaseIds(ctx, user);
     if (args.serviceId) {
-      return await ctx.db
+      const byService = await ctx.db
         .query("serviceDeliveries")
         .withIndex("by_service", (q) => q.eq("serviceId", args.serviceId!))
         .order("desc")
         .collect();
+      return byService.filter((d) => caseIds.has(d.caseId));
     }
-    // Scope to org cases
-    const effectiveOrgId = args.orgId ?? user.organizationId;
-    const orgCases = await ctx.db
-      .query("cases")
-      .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
-      .collect();
-    const caseIds = new Set(orgCases.map((c) => c._id));
     const all = await ctx.db.query("serviceDeliveries").order("desc").take(200);
     return all.filter((d) => caseIds.has(d.caseId));
   },
@@ -31,9 +38,10 @@ export const list = query({
 export const getById = query({
   args: { id: v.id("serviceDeliveries") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
     const delivery = await ctx.db.get(args.id);
     if (!delivery) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, delivery.caseId);
     return delivery;
   },
 });
@@ -41,7 +49,8 @@ export const getById = query({
 export const listByCase = query({
   args: { caseId: v.id("cases") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
+    await getCaseForUser(ctx, user, args.caseId);
     const deliveries = await ctx.db
       .query("serviceDeliveries")
       .withIndex("by_case", (q) => q.eq("caseId", args.caseId))
@@ -58,17 +67,19 @@ export const listByCase = query({
 });
 
 export const getWeeklyStats = query({
-  args: { orgId: v.id("organizations") },
+  args: { orgId: v.optional(v.id("organizations")) },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
+    resolveOrgId(user, args.orgId);
+    const caseIds = await visibleCaseIds(ctx, user);
     const now = Date.now();
     const weekAgo = now - 7 * 86400000;
-    const all = await ctx.db
+    const recent = await ctx.db
       .query("serviceDeliveries")
-      .withIndex("by_deliveryDate")
+      .withIndex("by_deliveryDate", (q) => q.gte("deliveryDate", weekAgo))
       .order("desc")
       .collect();
-    const thisWeek = all.filter((d) => d.deliveryDate >= weekAgo);
+    const thisWeek = recent.filter((d) => caseIds.has(d.caseId));
     const byService: Record<string, { count: number; totalDuration: number }> = {};
     for (const d of thisWeek) {
       const key = d.serviceId;
@@ -102,8 +113,11 @@ export const create = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
-    const caseDoc = await ctx.db.get(args.caseId);
-    if (!caseDoc) throw new Error("The requested record was not found");
+    const caseDoc = await getCaseForUser(ctx, user, args.caseId);
+    if (args.clientId !== undefined && args.clientId !== caseDoc.clientId) {
+      throw new Error("Client does not match this case");
+    }
+    await getOrgService(ctx, user, args.serviceId);
     const dateStr = args.deliveredDate ?? args.deliveryDate;
     const deliveredTs = dateStr ? new Date(dateStr).getTime() : Date.now();
     if (deliveredTs > Date.now() + 86400000) {
@@ -155,12 +169,7 @@ export const update = mutation({
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
-    if (user.role === "CaseWorker") {
-      const caseDoc = await ctx.db.get(existing.caseId);
-      if (caseDoc && caseDoc.assignedWorkerId !== user._id) {
-        throw new Error("You can only access your assigned cases");
-      }
-    }
+    await getCaseForUser(ctx, user, existing.caseId);
     const updates: Record<string, any> = { updatedAt: Date.now() };
     if (args.deliveredDate !== undefined) updates.deliveryDate = new Date(args.deliveredDate).getTime();
     if (args.units !== undefined) updates.duration = args.units;
@@ -177,6 +186,7 @@ export const remove = mutation({
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, existing.caseId);
     await ctx.db.delete(args.id);
     await ctx.db.insert("auditLogs", {
       userId: user._id,

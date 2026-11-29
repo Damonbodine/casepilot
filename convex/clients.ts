@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { query, mutation } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { requireAuth, requireRole, resolveOrgId, getClientForUser, canSeeCase } from "./lib/auth";
 
 export const list = query({
   args: {
@@ -10,7 +10,7 @@ export const list = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
     let results;
     if (args.status) {
       results = await ctx.db
@@ -35,27 +35,27 @@ export const list = query({
 export const getById = query({
   args: { id: v.id("clients") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
-    const client = await ctx.db.get(args.id);
-    if (!client) throw new Error("The requested record was not found");
+    const user = await requireAuth(ctx);
+    const client = await getClientForUser(ctx, user, args.id);
     const cases = await ctx.db
       .query("cases")
       .withIndex("by_client", (q) => q.eq("clientId", args.id))
       .collect();
-    return { ...client, caseCount: cases.length };
+    return { ...client, caseCount: cases.filter((c) => canSeeCase(user, c)).length };
   },
 });
 
 export const search = query({
   args: {
-    orgId: v.id("organizations"),
+    orgId: v.optional(v.id("organizations")),
     query: v.string(),
   },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
+    const orgId = resolveOrgId(user, args.orgId);
     const all = await ctx.db
       .query("clients")
-      .withIndex("by_organization", (q) => q.eq("organizationId", args.orgId))
+      .withIndex("by_organization", (q) => q.eq("organizationId", orgId))
       .collect();
     const q = args.query.toLowerCase();
     return all.filter(
@@ -68,16 +68,17 @@ export const search = query({
 
 export const listByOrganization = query({
   args: {
-    orgId: v.id("organizations"),
+    orgId: v.optional(v.id("organizations")),
     cursor: v.optional(v.string()),
     limit: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
-    const lim = args.limit ?? 50;
+    const user = await requireAuth(ctx);
+    const orgId = resolveOrgId(user, args.orgId);
+    const lim = Math.min(args.limit ?? 50, 200);
     return await ctx.db
       .query("clients")
-      .withIndex("by_organization", (q) => q.eq("organizationId", args.orgId))
+      .withIndex("by_organization", (q) => q.eq("organizationId", orgId))
       .order("desc")
       .take(lim);
   },
@@ -112,7 +113,7 @@ export const create = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker", "IntakeSpecialist"]);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
     const now = Date.now();
     const clientId = await ctx.db.insert("clients", {
       firstName: args.firstName,
@@ -170,8 +171,7 @@ export const update = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
-    const existing = await ctx.db.get(args.id);
-    if (!existing) throw new Error("The requested record was not found");
+    await getClientForUser(ctx, user, args.id);
     const updates: Record<string, any> = { updatedAt: Date.now() };
     if (args.firstName !== undefined) updates.firstName = args.firstName;
     if (args.lastName !== undefined) updates.lastName = args.lastName;
@@ -202,8 +202,7 @@ export const remove = mutation({
   args: { id: v.id("clients") },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
-    const existing = await ctx.db.get(args.id);
-    if (!existing) throw new Error("The requested record was not found");
+    await getClientForUser(ctx, user, args.id);
     const openCases = await ctx.db
       .query("cases")
       .withIndex("by_client", (q) => q.eq("clientId", args.id))

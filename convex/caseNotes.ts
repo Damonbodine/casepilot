@@ -1,19 +1,15 @@
 import { v } from "convex/values";
 import { query, mutation } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { requireAuth, requireRole, resolveOrgId, visibleCaseIds, getCaseForUser, canSeeNote } from "./lib/auth";
 
 export const list = query({
   args: { orgId: v.optional(v.id("organizations")) },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
-    const orgCases = await ctx.db
-      .query("cases")
-      .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
-      .collect();
-    const caseIds = new Set(orgCases.map((c) => c._id));
+    resolveOrgId(user, args.orgId);
+    const caseIds = await visibleCaseIds(ctx, user);
     const all = await ctx.db.query("caseNotes").order("desc").take(200);
-    return all.filter((n) => caseIds.has(n.caseId));
+    return all.filter((n) => caseIds.has(n.caseId) && canSeeNote(user, n));
   },
 });
 
@@ -23,7 +19,8 @@ export const getById = query({
     const user = await requireAuth(ctx);
     const note = await ctx.db.get(args.id);
     if (!note) throw new Error("The requested record was not found");
-    if (note.isPrivate && note.authorId !== user._id && user.role !== "Admin" && user.role !== "CaseManager") {
+    await getCaseForUser(ctx, user, note.caseId);
+    if (!canSeeNote(user, note)) {
       throw new Error("You do not have permission to view private notes");
     }
     return note;
@@ -37,6 +34,7 @@ export const listByCase = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
+    await getCaseForUser(ctx, user, args.caseId);
     let notes = await ctx.db
       .query("caseNotes")
       .withIndex("by_case", (q) => q.eq("caseId", args.caseId))
@@ -67,8 +65,7 @@ export const create = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
-    const caseDoc = await ctx.db.get(args.caseId);
-    if (!caseDoc) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, args.caseId);
     const now = Date.now();
     const noteId = await ctx.db.insert("caseNotes", {
       caseId: args.caseId,
@@ -110,6 +107,8 @@ export const update = mutation({
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, existing.caseId);
+    if (!canSeeNote(user, existing)) throw new Error("The requested record was not found");
     if (user.role === "CaseWorker" && existing.authorId !== user._id) {
       throw new Error("Your role does not have permission for this action");
     }
@@ -128,6 +127,7 @@ export const remove = mutation({
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    await getCaseForUser(ctx, user, existing.caseId);
     await ctx.db.delete(args.id);
     await ctx.db.insert("auditLogs", {
       userId: user._id,

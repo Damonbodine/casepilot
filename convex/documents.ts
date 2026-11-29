@@ -1,6 +1,26 @@
 import { v } from "convex/values";
-import { query, mutation, action } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { query, mutation, QueryCtx, MutationCtx } from "./_generated/server";
+import { Doc } from "./_generated/dataModel";
+import {
+  requireAuth,
+  requireRole,
+  resolveOrgId,
+  visibleCaseIds,
+  getCaseForUser,
+  getClientForUser,
+  ActiveUser,
+} from "./lib/auth";
+
+// A document is visible if its client is in the caller's organization and,
+// when it belongs to a case, the caller may see that case.
+async function assertCanSeeDocument(
+  ctx: QueryCtx | MutationCtx,
+  user: ActiveUser,
+  doc: Doc<"documents">
+) {
+  await getClientForUser(ctx, user, doc.clientId);
+  if (doc.caseId) await getCaseForUser(ctx, user, doc.caseId);
+}
 
 export const list = query({
   args: {
@@ -9,14 +29,17 @@ export const list = query({
   },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
     const orgClients = await ctx.db
       .query("clients")
       .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
       .collect();
     const clientIds = new Set(orgClients.map((c) => c._id));
+    const caseIds = await visibleCaseIds(ctx, user);
     const all = await ctx.db.query("documents").order("desc").take(200);
-    const scoped = all.filter((d) => clientIds.has(d.clientId));
+    const scoped = all.filter(
+      (d) => clientIds.has(d.clientId) && (d.caseId ? caseIds.has(d.caseId) : user.role !== "CaseWorker")
+    );
     if (args.documentType) {
       return scoped.filter((d) => d.type === args.documentType);
     }
@@ -27,9 +50,10 @@ export const list = query({
 export const getById = query({
   args: { id: v.id("documents") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
     const doc = await ctx.db.get(args.id);
     if (!doc) throw new Error("The requested record was not found");
+    await assertCanSeeDocument(ctx, user, doc);
     return doc;
   },
 });
@@ -37,7 +61,8 @@ export const getById = query({
 export const listByCase = query({
   args: { caseId: v.id("cases") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
+    const user = await requireAuth(ctx);
+    await getCaseForUser(ctx, user, args.caseId);
     return await ctx.db
       .query("documents")
       .withIndex("by_case", (q) => q.eq("caseId", args.caseId))
@@ -49,19 +74,22 @@ export const listByCase = query({
 export const listByClient = query({
   args: { clientId: v.id("clients") },
   handler: async (ctx, args) => {
-    await requireAuth(ctx);
-    return await ctx.db
+    const user = await requireAuth(ctx);
+    await getClientForUser(ctx, user, args.clientId);
+    const caseIds = await visibleCaseIds(ctx, user);
+    const docs = await ctx.db
       .query("documents")
       .withIndex("by_client", (q) => q.eq("clientId", args.clientId))
       .order("desc")
       .collect();
+    return docs.filter((d) => (d.caseId ? caseIds.has(d.caseId) : user.role !== "CaseWorker"));
   },
 });
 
 export const generateUploadUrl = mutation({
   args: {},
   handler: async (ctx) => {
-    await requireAuth(ctx);
+    await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
     return await ctx.storage.generateUploadUrl();
   },
 });
@@ -81,6 +109,8 @@ export const create = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
+    const caseDoc = await getCaseForUser(ctx, user, args.caseId);
+    if (caseDoc.clientId !== args.clientId) throw new Error("Client does not match this case");
     const now = Date.now();
     const docId = await ctx.db.insert("documents", {
       caseId: args.caseId,
@@ -123,9 +153,10 @@ export const update = mutation({
     description: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
+    const user = await requireRole(ctx, ["Admin", "CaseManager", "CaseWorker"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    await assertCanSeeDocument(ctx, user, existing);
     const updates: Record<string, any> = { updatedAt: Date.now() };
     if (args.name !== undefined) updates.name = args.name;
     if (args.documentType !== undefined) updates.type = args.documentType;
@@ -141,6 +172,7 @@ export const remove = mutation({
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
     const existing = await ctx.db.get(args.id);
     if (!existing) throw new Error("The requested record was not found");
+    await assertCanSeeDocument(ctx, user, existing);
     await ctx.db.delete(args.id);
     await ctx.db.insert("auditLogs", {
       userId: user._id,

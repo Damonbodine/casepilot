@@ -16,7 +16,8 @@ export default defineSchema({
       v.literal("ReadOnlyViewer")
     ),
     title: v.optional(v.string()),
-    organizationId: v.id("organizations"),
+    // Unset for new sign-ups until an Admin adds them to an organization.
+    organizationId: v.optional(v.id("organizations")),
     isActive: v.boolean(),
     caseloadLimit: v.optional(v.number()),
     lastLoginAt: v.optional(v.number()),
@@ -476,10 +477,14 @@ export default defineSchema({
     website: v.optional(v.string()),
     primaryContactName: v.string(),
     isActive: v.boolean(),
+    // Owning organization. Older rows without one are a shared, read-only
+    // directory until backfilled with partners:assignUnscopedToOrganization.
+    organizationId: v.optional(v.id("organizations")),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
     .index("by_name", ["name"])
+    .index("by_organization", ["organizationId"])
     .index("by_category", ["category"])
     .index("by_isActive", ["isActive"]),
 

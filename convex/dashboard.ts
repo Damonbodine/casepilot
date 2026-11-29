@@ -1,16 +1,24 @@
 import { v } from "convex/values";
 import { query } from "./_generated/server";
-import { requireAuth, requireRole } from "./lib/auth";
+import { requireAuth, requireRole, resolveOrgId, getOrgUser, visibleCaseIds } from "./lib/auth";
 
 export const getCaseloadStats = query({
   args: { workerId: v.optional(v.id("users")) },
   handler: async (ctx, args) => {
     const user = await requireAuth(ctx);
     const effectiveWorkerId = args.workerId ?? user._id;
-    const cases = await ctx.db
-      .query("cases")
-      .withIndex("by_assignedWorker", (q) => q.eq("assignedWorkerId", effectiveWorkerId))
-      .collect();
+    if (effectiveWorkerId !== user._id) {
+      if (user.role !== "Admin" && user.role !== "CaseManager") {
+        throw new Error("Your role does not have permission for this action");
+      }
+      await getOrgUser(ctx, user, effectiveWorkerId);
+    }
+    const cases = (
+      await ctx.db
+        .query("cases")
+        .withIndex("by_assignedWorker", (q) => q.eq("assignedWorkerId", effectiveWorkerId))
+        .collect()
+    ).filter((c) => c.organizationId === user.organizationId);
     const active = cases.filter((c) => c.status !== "Closed");
     const statusCounts: Record<string, number> = {};
     const priorityCounts: Record<string, number> = {};
@@ -20,7 +28,10 @@ export const getCaseloadStats = query({
     }
     const now = Date.now();
     const overdue = active.filter((c) => c.targetCloseDate && c.targetCloseDate < now);
-    const recentActivities = await ctx.db.query("caseActivities").order("desc").take(10);
+    const caseIds = new Set(cases.map((c) => c._id));
+    const recentActivities = (await ctx.db.query("caseActivities").order("desc").take(100))
+      .filter((a) => caseIds.has(a.caseId))
+      .slice(0, 10);
     return {
       totalActive: active.length,
       totalClosed: cases.length - active.length,
@@ -36,7 +47,7 @@ export const getManagerStats = query({
   args: { orgId: v.optional(v.id("organizations")) },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
     const allCases = await ctx.db
       .query("cases")
       .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
@@ -82,7 +93,7 @@ export const getAnalyticsStats = query({
   },
   handler: async (ctx, args) => {
     const user = await requireRole(ctx, ["Admin", "CaseManager"]);
-    const effectiveOrgId = args.orgId ?? user.organizationId;
+    const effectiveOrgId = resolveOrgId(user, args.orgId);
     const allCases = await ctx.db
       .query("cases")
       .withIndex("by_organization", (q) => q.eq("organizationId", effectiveOrgId))
@@ -96,10 +107,15 @@ export const getAnalyticsStats = query({
       closedCases.length > 0
         ? closedCases.reduce((sum, c) => sum + ((c.closeDate! - c.openDate) / 86400000), 0) / closedCases.length
         : 0;
+    const orgCaseIds = await visibleCaseIds(ctx, user);
     const deliveries = await ctx.db.query("serviceDeliveries").order("desc").take(500);
-    const recentDeliveries = deliveries.filter((d) => d.deliveryDate >= thirtyDaysAgo);
+    const recentDeliveries = deliveries.filter(
+      (d) => d.deliveryDate >= thirtyDaysAgo && orgCaseIds.has(d.caseId)
+    );
     const referrals = await ctx.db.query("referrals").order("desc").take(500);
-    const recentReferrals = referrals.filter((r) => r.createdAt >= thirtyDaysAgo);
+    const recentReferrals = referrals.filter(
+      (r) => r.createdAt >= thirtyDaysAgo && orgCaseIds.has(r.caseId)
+    );
     const typeCounts: Record<string, number> = {};
     for (const c of allCases) {
       typeCounts[c.type] = (typeCounts[c.type] || 0) + 1;
